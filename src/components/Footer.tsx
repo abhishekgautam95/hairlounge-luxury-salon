@@ -168,7 +168,13 @@ export function Footer() {
             © {new Date().getFullYear()} {siteConfig.brand.name} — {siteConfig.brand.tagline}. All rights reserved.
           </p>
           <div className="flex items-center gap-4">
-            <p className="tracking-[0.06em]">
+            <Link
+              href="/admin"
+              className="tracking-[0.06em] text-[#7D8AA0] transition-colors hover:text-[#F3DFBA]"
+            >
+              Staff Portal
+            </Link>
+            <p className="hidden tracking-[0.06em] md:block">
               Crafted for dimensional beauty &amp; quiet luxury.
             </p>
             <button

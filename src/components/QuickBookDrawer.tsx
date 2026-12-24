@@ -23,6 +23,8 @@ import {
 import { bookingAddOns, services } from "@/data/services";
 import { stylists } from "@/data/stylists";
 import { siteConfig } from "@/data/site";
+import { QUICK_SLOTS } from "@/lib/booking-constants";
+import { getLocalDateOffset } from "@/lib/date";
 import { LiquidButton } from "./LiquidButton";
 
 interface OpenDrawerOptions {
@@ -46,25 +48,53 @@ export function useQuickBook() {
   return useContext(QuickBookContext);
 }
 
-const QUICK_SLOTS = ["10:00 AM", "11:15 AM", "2:00 PM", "3:30 PM", "4:45 PM"];
-
-function getDefaultDate() {
-  const d = new Date();
-  d.setDate(d.getDate() + 2);
-  return d.toISOString().split("T")[0];
-}
-
 export function QuickBookProvider({ children }: { children: React.ReactNode }) {
   const [isOpen, setIsOpen] = useState(false);
   const [serviceId, setServiceId] = useState(services[0].id);
   const [stylistId, setStylistId] = useState("any");
   const [addOnIds, setAddOnIds] = useState<string[]>(["vintage-champagne"]);
-  const [date, setDate] = useState(getDefaultDate());
-  const [timeSlot, setTimeSlot] = useState(QUICK_SLOTS[1]);
+  const [minDate, setMinDate] = useState("");
+  const [date, setDate] = useState("");
+  const [timeSlot, setTimeSlot] = useState<string>(QUICK_SLOTS[1]);
   const [guestName, setGuestName] = useState("");
   const [guestPhone, setGuestPhone] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [confirmedRef, setConfirmedRef] = useState<string | null>(null);
+  const [bookedSlots, setBookedSlots] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setMinDate(getLocalDateOffset(0));
+    setDate(getLocalDateOffset(2));
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen || !date) return;
+    let cancelled = false;
+    fetch(
+      `/api/availability?date=${encodeURIComponent(date)}&stylistId=${encodeURIComponent(stylistId)}`
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { slots?: { timeSlot: string; available: boolean }[] } | null) => {
+        if (cancelled || !data?.slots) return;
+        const map: Record<string, boolean> = {};
+        for (const s of data.slots) {
+          map[s.timeSlot] = !s.available;
+        }
+        setBookedSlots(map);
+        setTimeSlot((current) => {
+          if (!map[current]) return current;
+          const openSlot = QUICK_SLOTS.find((slot) => !map[slot]);
+          return openSlot ?? current;
+        });
+      })
+      .catch(() => {
+        // Keep drawer responsive if offline
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, date, stylistId]);
 
   const openQuickBook = useCallback((options?: OpenDrawerOptions) => {
     if (options?.serviceId && services.some((s) => s.id === options.serviceId)) {
@@ -127,8 +157,16 @@ export function QuickBookProvider({ children }: { children: React.ReactNode }) {
     );
   };
 
-  const handleConfirm = (e: React.FormEvent) => {
+  const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!date) {
+      setError("Please select a preferred date.");
+      return;
+    }
+    if (bookedSlots[timeSlot]) {
+      setError("That slot is already booked. Please choose another time.");
+      return;
+    }
     if (guestName.trim().length < 2) {
       setError("Please enter your name.");
       return;
@@ -138,7 +176,38 @@ export function QuickBookProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     setError(null);
-    setConfirmedRef(`HL-${Math.floor(100000 + Math.random() * 900000)}`);
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/bookings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source: "quick",
+          serviceId,
+          stylistId,
+          addOnIds,
+          date,
+          timeSlot,
+          guestName,
+          guestPhone,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | { reference?: string; error?: string }
+        | null;
+      if (!res.ok || !data?.reference) {
+        setError(data?.error ?? "Unable to reserve slot right now.");
+        if (res.status === 409) {
+          setBookedSlots((prev) => ({ ...prev, [timeSlot]: true }));
+        }
+        return;
+      }
+      setConfirmedRef(data.reference);
+    } catch {
+      setError("Network error. Please try again.");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const fullBookingHref = useMemo(() => {
@@ -381,7 +450,7 @@ export function QuickBookProvider({ children }: { children: React.ReactNode }) {
                       id="qb-date"
                       type="date"
                       value={date}
-                      min={new Date().toISOString().split("T")[0]}
+                      min={minDate || undefined}
                       onChange={(e) => setDate(e.target.value)}
                       className="hl-input py-2 text-xs [color-scheme:dark]"
                     />
@@ -401,8 +470,13 @@ export function QuickBookProvider({ children }: { children: React.ReactNode }) {
                       className="hl-input py-2 text-xs"
                     >
                       {QUICK_SLOTS.map((slot) => (
-                        <option key={slot} value={slot} className="bg-[#0B0F17]">
-                          {slot}
+                        <option
+                          key={slot}
+                          value={slot}
+                          disabled={Boolean(bookedSlots[slot])}
+                          className="bg-[#0B0F17]"
+                        >
+                          {bookedSlots[slot] ? `${slot} (Booked)` : slot}
                         </option>
                       ))}
                     </select>
@@ -454,9 +528,10 @@ export function QuickBookProvider({ children }: { children: React.ReactNode }) {
                 form="quick-book-form"
                 variant="gold"
                 size="md"
-                className="w-full"
+                disabled={submitting}
+                className={`w-full ${submitting ? "opacity-70" : ""}`}
               >
-                <span>Reserve Quick Slot</span>
+                <span>{submitting ? "Reserving..." : "Reserve Quick Slot"}</span>
                 <ArrowRight className="h-4 w-4" />
               </LiquidButton>
               <Link

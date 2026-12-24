@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Image from "next/image";
 import { ArrowRight, Calendar, Check, CheckCircle2, Heart, Sparkles, Users } from "lucide-react";
 import { bridalPackages, bridalTimeline } from "@/data/bridal";
+import { getLocalDateOffset } from "@/lib/date";
 import { EditorialDivider } from "./EditorialDivider";
 import { GlassCard } from "./GlassCard";
 import { LiquidButton } from "./LiquidButton";
@@ -28,8 +29,15 @@ export function BridalClient() {
     selectedPackage: bridalPackages[1].name,
     message: "",
   });
+  const [minDate, setMinDate] = useState("");
   const [errors, setErrors] = useState<Partial<Record<keyof BridalForm, string>>>({});
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [submittedRef, setSubmittedRef] = useState<string | null>(null);
+
+  useEffect(() => {
+    setMinDate(getLocalDateOffset(0));
+  }, []);
 
   const selectPackageAndScroll = (packageName: string) => {
     setForm((prev) => ({ ...prev, selectedPackage: packageName }));
@@ -38,17 +46,45 @@ export function BridalClient() {
     if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const nextErrors: Partial<Record<keyof BridalForm, string>> = {};
     if (form.name.trim().length < 2) nextErrors.name = "Please enter your full name.";
     if (form.phone.trim().length < 7) nextErrors.phone = "Please provide a valid phone or WhatsApp number.";
     if (!form.eventDate) nextErrors.eventDate = "Please choose your wedding or event date.";
     setErrors(nextErrors);
+    setServerError(null);
     if (Object.keys(nextErrors).length > 0) return;
 
-    const code = `HL-BR-${Math.floor(100000 + Math.random() * 900000)}`;
-    setSubmittedRef(code);
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/bridal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          packageName: form.selectedPackage,
+          guestName: form.name,
+          guestPhone: form.phone,
+          eventDate: form.eventDate,
+          partySize: form.partySize,
+          message: form.message,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | { reference?: string; error?: string }
+        | null;
+      if (!res.ok || !data?.reference) {
+        setServerError(
+          data?.error ?? "Unable to submit your inquiry right now. Please try again."
+        );
+        return;
+      }
+      setSubmittedRef(data.reference);
+    } catch {
+      setServerError("Network error. Please check your connection and try again.");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -352,6 +388,7 @@ export function BridalClient() {
                       <input
                         id="bridal-date"
                         type="date"
+                        min={minDate || undefined}
                         value={form.eventDate}
                         onChange={(e) => setForm({ ...form, eventDate: e.target.value })}
                         className="hl-input [color-scheme:dark]"
@@ -393,8 +430,22 @@ export function BridalClient() {
                     />
                   </div>
 
-                  <LiquidButton type="submit" variant="gold" size="lg" className="w-full">
-                    <span>Request Bridal Consultation</span>
+                  {serverError && (
+                    <p className="rounded-xl border border-[#F3A8A8]/40 bg-[#F3A8A8]/10 px-4 py-2.5 text-xs text-[#F3A8A8]">
+                      {serverError}
+                    </p>
+                  )}
+
+                  <LiquidButton
+                    type="submit"
+                    variant="gold"
+                    size="lg"
+                    disabled={submitting}
+                    className={`w-full ${submitting ? "opacity-70" : ""}`}
+                  >
+                    <span>
+                      {submitting ? "Sending Inquiry..." : "Request Bridal Consultation"}
+                    </span>
                     <ArrowRight className="h-4 w-4" />
                   </LiquidButton>
                 </form>

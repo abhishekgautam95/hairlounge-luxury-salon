@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import Image from "next/image";
 import {
@@ -18,24 +18,21 @@ import {
 import { bookingAddOns, services } from "@/data/services";
 import { stylists } from "@/data/stylists";
 import { siteConfig } from "@/data/site";
+import { TIME_SLOTS } from "@/lib/booking-constants";
+import {
+  buildCalendarRange,
+  escapeIcsText,
+  getLocalDateOffset,
+} from "@/lib/date";
 import { GlassCard } from "./GlassCard";
 import { LiquidButton } from "./LiquidButton";
 import { SectionHeader } from "./SectionHeader";
 
-const TIME_SLOTS = [
-  "10:00 AM",
-  "11:15 AM",
-  "12:30 PM",
-  "2:00 PM",
-  "3:30 PM",
-  "4:45 PM",
-  "6:00 PM",
-];
-
-function getDefaultDate() {
-  const d = new Date();
-  d.setDate(d.getDate() + 2);
-  return d.toISOString().split("T")[0];
+interface AvailabilitySlot {
+  timeSlot: string;
+  available: boolean;
+  remainingCapacity: number;
+  totalCapacity: number;
 }
 
 const STEPS = [
@@ -47,6 +44,7 @@ const STEPS = [
 
 export function BookingClient() {
   const searchParams = useSearchParams();
+  const hasHydratedDraftRef = useRef(false);
   const [step, setStep] = useState(1);
 
   const [selectedServiceId, setSelectedServiceId] = useState<string>(
@@ -56,7 +54,8 @@ export function BookingClient() {
   const [selectedAddOnIds, setSelectedAddOnIds] = useState<string[]>([
     "vintage-champagne",
   ]);
-  const [date, setDate] = useState<string>(getDefaultDate());
+  const [minDate, setMinDate] = useState<string>("");
+  const [date, setDate] = useState<string>("");
   const [timeSlot, setTimeSlot] = useState<string>(TIME_SLOTS[2]);
   const [contact, setContact] = useState({
     name: "",
@@ -65,25 +64,83 @@ export function BookingClient() {
     notes: "",
   });
   const [formError, setFormError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [confirmedRef, setConfirmedRef] = useState<string | null>(null);
+  const [availability, setAvailability] = useState<Record<string, AvailabilitySlot>>({});
+  const [loadingAvailability, setLoadingAvailability] = useState(false);
 
+  // Hydrate booking state once from query params or sessionStorage, and initialize local dates
   useEffect(() => {
+    const today = getLocalDateOffset(0);
+    const defaultDate = getLocalDateOffset(2);
+    setMinDate(today);
+
     const svc = searchParams.get("service");
     const sty = searchParams.get("stylist");
     const addonsParam = searchParams.get("addons");
-    if (svc && services.some((s) => s.id === svc)) {
-      setSelectedServiceId(svc);
-    }
-    if (sty && stylists.some((s) => s.id === sty)) {
-      setSelectedStylistId(sty);
-    }
-    if (addonsParam) {
-      const validIds = addonsParam
-        .split(",")
-        .filter((id) => bookingAddOns.some((a) => a.id === id));
-      if (validIds.length > 0) {
-        setSelectedAddOnIds(validIds);
+    const hasQueryOverrides = Boolean(svc || sty || addonsParam);
+
+    if (hasQueryOverrides) {
+      if (svc && services.some((s) => s.id === svc)) {
+        setSelectedServiceId(svc);
       }
+      if (sty && stylists.some((s) => s.id === sty)) {
+        setSelectedStylistId(sty);
+      }
+      if (addonsParam) {
+        const validIds = addonsParam
+          .split(",")
+          .filter((id) => bookingAddOns.some((a) => a.id === id));
+        if (validIds.length > 0) {
+          setSelectedAddOnIds(validIds);
+        }
+      }
+      setDate((prev) => prev || defaultDate);
+      hasHydratedDraftRef.current = true;
+      return;
+    }
+
+    let restoredDate = "";
+    if (!hasHydratedDraftRef.current) {
+      try {
+        const saved = window.sessionStorage.getItem("hl-booking-draft");
+        if (saved) {
+          const parsed = JSON.parse(saved) as {
+            serviceId?: string;
+            stylistId?: string;
+            addOnIds?: string[];
+            date?: string;
+            timeSlot?: string;
+          };
+          if (parsed.serviceId && services.some((s) => s.id === parsed.serviceId)) {
+            setSelectedServiceId(parsed.serviceId);
+          }
+          if (
+            parsed.stylistId &&
+            (parsed.stylistId === "any" ||
+              stylists.some((s) => s.id === parsed.stylistId))
+          ) {
+            setSelectedStylistId(parsed.stylistId);
+          }
+          if (Array.isArray(parsed.addOnIds)) {
+            setSelectedAddOnIds(
+              parsed.addOnIds.filter((id) =>
+                bookingAddOns.some((a) => a.id === id)
+              )
+            );
+          }
+          if (parsed.date && parsed.date >= today) {
+            restoredDate = parsed.date;
+          }
+          if (parsed.timeSlot && (TIME_SLOTS as readonly string[]).includes(parsed.timeSlot)) {
+            setTimeSlot(parsed.timeSlot);
+          }
+        }
+      } catch {
+        // Ignore malformed storage data
+      }
+      setDate(restoredDate || defaultDate);
+      hasHydratedDraftRef.current = true;
     }
   }, [searchParams]);
 
@@ -147,48 +204,42 @@ export function BookingClient() {
     }
   };
 
-  // Persist booking selections in sessionStorage so refreshes never lose progress
+  // Fetch live slot availability whenever date or stylist changes
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    try {
-      const svc = searchParams.get("service");
-      const sty = searchParams.get("stylist");
-      const addonsParam = searchParams.get("addons");
-      if (svc || sty || addonsParam) return;
-      const saved = window.sessionStorage.getItem("hl-booking-draft");
-      if (!saved) return;
-      const parsed = JSON.parse(saved) as {
-        serviceId?: string;
-        stylistId?: string;
-        addOnIds?: string[];
-        date?: string;
-        timeSlot?: string;
-      };
-      if (parsed.serviceId && services.some((s) => s.id === parsed.serviceId)) {
-        setSelectedServiceId(parsed.serviceId);
-      }
-      if (
-        parsed.stylistId &&
-        (parsed.stylistId === "any" || stylists.some((s) => s.id === parsed.stylistId))
-      ) {
-        setSelectedStylistId(parsed.stylistId);
-      }
-      if (Array.isArray(parsed.addOnIds)) {
-        setSelectedAddOnIds(
-          parsed.addOnIds.filter((id) => bookingAddOns.some((a) => a.id === id))
-        );
-      }
-      if (parsed.date) setDate(parsed.date);
-      if (parsed.timeSlot && TIME_SLOTS.includes(parsed.timeSlot)) {
-        setTimeSlot(parsed.timeSlot);
-      }
-    } catch {
-      // Ignore malformed storage data
-    }
-  }, [searchParams]);
+    if (!date) return;
+    let cancelled = false;
+    setLoadingAvailability(true);
+    fetch(
+      `/api/availability?date=${encodeURIComponent(date)}&stylistId=${encodeURIComponent(selectedStylistId)}`
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { slots?: AvailabilitySlot[] } | null) => {
+        if (cancelled || !data?.slots) return;
+        const map: Record<string, AvailabilitySlot> = {};
+        for (const slot of data.slots) {
+          map[slot.timeSlot] = slot;
+        }
+        setAvailability(map);
+        setTimeSlot((current) => {
+          if (map[current]?.available !== false) return current;
+          const firstOpen = data.slots?.find((s) => s.available);
+          return firstOpen ? firstOpen.timeSlot : current;
+        });
+      })
+      .catch(() => {
+        // Keep UI usable if transient network error occurs
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingAvailability(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [date, selectedStylistId]);
 
+  // Persist booking selections in sessionStorage after initial hydration completes
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (!hasHydratedDraftRef.current) return;
     try {
       window.sessionStorage.setItem(
         "hl-booking-draft",
@@ -205,8 +256,16 @@ export function BookingClient() {
     }
   }, [selectedServiceId, selectedStylistId, selectedAddOnIds, date, timeSlot]);
 
-  const handleConfirm = (e: React.FormEvent) => {
+  const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!date) {
+      setFormError("Please select a preferred appointment date.");
+      return;
+    }
+    if (availability[timeSlot]?.available === false) {
+      setFormError("That time slot is already booked. Please select another slot.");
+      return;
+    }
     if (contact.name.trim().length < 2) {
       setFormError("Please enter your full name.");
       return;
@@ -220,28 +279,86 @@ export function BookingClient() {
       return;
     }
     setFormError(null);
-    const ref = `HL-${Math.floor(100000 + Math.random() * 900000)}`;
-    setConfirmedRef(ref);
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/bookings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source: "full",
+          serviceId: selectedServiceId,
+          stylistId: selectedStylistId,
+          addOnIds: selectedAddOnIds,
+          date,
+          timeSlot,
+          guestName: contact.name,
+          guestPhone: contact.phone,
+          guestEmail: contact.email,
+          notes: contact.notes,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | { reference?: string; error?: string }
+        | null;
+      if (!res.ok || !data?.reference) {
+        setFormError(
+          data?.error ?? "Unable to confirm booking right now. Please try again."
+        );
+        if (res.status === 409) {
+          // Refresh live slot availability immediately
+          setAvailability((prev) => ({
+            ...prev,
+            [timeSlot]: {
+              timeSlot,
+              available: false,
+              remainingCapacity: 0,
+              totalCapacity: prev[timeSlot]?.totalCapacity ?? 1,
+            },
+          }));
+        }
+        return;
+      }
+      setConfirmedRef(data.reference);
+      try {
+        window.sessionStorage.removeItem("hl-booking-draft");
+      } catch {
+        // Ignore storage errors
+      }
+    } catch {
+      setFormError("Network error. Please check your connection and try again.");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const downloadCalendarInvite = () => {
     if (!confirmedRef) return;
-    const compactDate = date.replaceAll("-", "");
+    const range = buildCalendarRange(date, timeSlot, totalDurationMinutes);
+    if (!range) return;
     const addOnText =
       selectedAddOns.length > 0
         ? ` | Ritual Add-Ons: ${selectedAddOns.map((a) => a.name).join(", ")}`
         : "";
+    const summary = escapeIcsText(`HAIRLOUNGE — ${selectedService.name}`);
+    const description = escapeIcsText(
+      `Ref ${confirmedRef} | Stylist: ${
+        selectedStylist?.name ?? "Any Available Master Stylist"
+      } | Time: ${timeSlot}${addOnText} | Est: ${estimatedTotalLabel}`
+    );
+    const location = escapeIcsText(
+      `${siteConfig.branch.addressLine1}, ${siteConfig.branch.addressLine2}`
+    );
     const ics = [
       "BEGIN:VCALENDAR",
       "VERSION:2.0",
       "PRODID:-//HAIRLOUNGE//Luxury Salon Booking//EN",
       "BEGIN:VEVENT",
       `UID:${confirmedRef}@hairloungesalon.com`,
-      `DTSTART:${compactDate}T120000Z`,
-      `DTEND:${compactDate}T140000Z`,
-      `SUMMARY:HAIRLOUNGE — ${selectedService.name}`,
-      `DESCRIPTION:Ref ${confirmedRef} | Stylist: ${selectedStylist?.name ?? "Any Available Master Stylist"} | Time: ${timeSlot}${addOnText} | Est: ${estimatedTotalLabel}`,
-      `LOCATION:${siteConfig.branch.addressLine1}, ${siteConfig.branch.addressLine2}`,
+      `DTSTART:${range.dtStart}`,
+      `DTEND:${range.dtEnd}`,
+      `SUMMARY:${summary}`,
+      `DESCRIPTION:${description}`,
+      `LOCATION:${location}`,
       "END:VEVENT",
       "END:VCALENDAR",
     ].join("\r\n");
@@ -645,31 +762,48 @@ export function BookingClient() {
                       <input
                         id="booking-date"
                         type="date"
-                        min={new Date().toISOString().split("T")[0]}
+                        min={minDate || undefined}
                         value={date}
                         onChange={(e) => setDate(e.target.value)}
                         className="hl-input max-w-xs [color-scheme:dark]"
                       />
                     </div>
                     <div>
-                      <p className="mb-3 text-xs font-semibold uppercase tracking-[0.18em] text-[#D7DCE5]">
-                        Available Time Slots
-                      </p>
+                      <div className="mb-3 flex items-center justify-between gap-2">
+                        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#D7DCE5]">
+                          Available Time Slots
+                        </p>
+                        {loadingAvailability && (
+                          <span className="text-[11px] text-[#E6C48A]">
+                            Checking live availability...
+                          </span>
+                        )}
+                      </div>
                       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                         {TIME_SLOTS.map((slot) => {
-                          const active = slot === timeSlot;
+                          const slotInfo = availability[slot];
+                          const isBooked = slotInfo?.available === false;
+                          const active = slot === timeSlot && !isBooked;
                           return (
                             <button
                               key={slot}
                               type="button"
+                              disabled={isBooked}
                               onClick={() => setTimeSlot(slot)}
                               className={`rounded-xl border px-3 py-3 text-xs font-semibold tracking-[0.06em] transition-all ${
-                                active
+                                isBooked
+                                  ? "cursor-not-allowed border-white/8 bg-[#0B0F17]/35 text-[#647087] line-through"
+                                  : active
                                   ? "border-[#E6C48A] bg-gradient-to-r from-[#F3DFBA] via-[#E6C48A] to-[#C99E5F] text-[#0B0F17] shadow-[0_0_20px_rgba(230,196,138,0.28)]"
                                   : "border-white/12 bg-[#0B0F17]/60 text-[#D7DCE5] hover:border-[#E6C48A]/50"
                               }`}
                             >
-                              {slot}
+                              <span className="block">{slot}</span>
+                              {isBooked && (
+                                <span className="mt-0.5 block text-[9px] font-medium uppercase tracking-[0.14em] no-underline">
+                                  Booked
+                                </span>
+                              )}
                             </button>
                           );
                         })}
@@ -803,8 +937,10 @@ export function BookingClient() {
                     form="booking-confirm-form"
                     variant="gold"
                     size="md"
+                    disabled={submitting}
+                    className={submitting ? "opacity-70" : ""}
                   >
-                    <span>Confirm Booking</span>
+                    <span>{submitting ? "Saving Booking..." : "Confirm Booking"}</span>
                     <Check className="h-4 w-4" />
                   </LiquidButton>
                 )}
@@ -852,7 +988,7 @@ export function BookingClient() {
                       <Calendar className="h-3.5 w-3.5 text-[#E6C48A]" />
                       Date
                     </dt>
-                    <dd className="font-medium text-[#F8F5EF]">{date}</dd>
+                    <dd className="font-medium text-[#F8F5EF]">{date || "—"}</dd>
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <dt className="inline-flex items-center gap-2 text-[#B6C0D2]">

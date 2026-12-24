@@ -1,8 +1,9 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { CheckCircle2, Gift, MessageCircle, Sparkles } from "lucide-react";
 import { siteConfig } from "@/data/site";
+import { getLocalDateOffset } from "@/lib/date";
 import { GlassCard } from "./GlassCard";
 import { LiquidButton } from "./LiquidButton";
 import { SectionHeader } from "./SectionHeader";
@@ -17,25 +18,58 @@ export function GiftCardsClient() {
   const [message, setMessage] = useState(
     "For an unhurried afternoon of quiet luxury & champagne shine."
   );
-  const [deliveryDate, setDeliveryDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    return d.toISOString().split("T")[0];
-  });
+  const [minDate, setMinDate] = useState("");
+  const [deliveryDate, setDeliveryDate] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [voucherRef, setVoucherRef] = useState<string | null>(null);
+
+  useEffect(() => {
+    setMinDate(getLocalDateOffset(0));
+    setDeliveryDate(getLocalDateOffset(1));
+  }, []);
 
   const effectiveAmount = useMemo(() => {
     const parsed = Number(customAmount);
     if (customAmount.trim() !== "" && !Number.isNaN(parsed) && parsed >= 25) {
-      return Math.round(parsed);
+      return Math.min(5000, Math.round(parsed));
     }
     return amount;
   }, [amount, customAmount]);
 
-  const handleGenerate = (e: React.FormEvent) => {
+  const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const ref = `HL-GC-${Math.floor(100000 + Math.random() * 900000)}`;
-    setVoucherRef(ref);
+    setError(null);
+    if (!deliveryDate) {
+      setError("Please select a delivery date.");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/gift-cards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          amount: effectiveAmount,
+          recipientName: recipient,
+          senderName: sender,
+          deliveryDate,
+          message,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | { reference?: string; error?: string }
+        | null;
+      if (!res.ok || !data?.reference) {
+        setError(data?.error ?? "Unable to create voucher right now. Please try again.");
+        return;
+      }
+      setVoucherRef(data.reference);
+    } catch {
+      setError("Network error. Please check your connection and try again.");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const whatsappOrderUrl = useMemo(() => {
@@ -140,7 +174,7 @@ export function GiftCardsClient() {
                   </h2>
                   <p className="mt-2 text-sm leading-relaxed text-[#D7DCE5]">
                     Your <span className="text-[#F3DFBA]">${effectiveAmount}</span> e-voucher preview for{" "}
-                    <span className="text-[#F3DFBA]">{recipient}</span> is ready under reference{" "}
+                    <span className="text-[#F3DFBA]">{recipient.trim() || "Valued Guest"}</span> is ready under reference{" "}
                     <span className="font-mono text-[#F3DFBA]">{voucherRef}</span>. Complete payment &amp; delivery via our WhatsApp concierge.
                   </p>
                 </div>
@@ -195,6 +229,8 @@ export function GiftCardsClient() {
                     })}
                   </div>
                   <input
+                    id="gc-custom-amount"
+                    aria-label="Custom gift card amount in dollars"
                     type="number"
                     min={25}
                     max={5000}
@@ -249,7 +285,7 @@ export function GiftCardsClient() {
                     id="gc-date"
                     type="date"
                     value={deliveryDate}
-                    min={new Date().toISOString().split("T")[0]}
+                    min={minDate || undefined}
                     onChange={(e) => setDeliveryDate(e.target.value)}
                     className="hl-input max-w-xs [color-scheme:dark]"
                   />
@@ -271,9 +307,25 @@ export function GiftCardsClient() {
                   />
                 </div>
 
-                <LiquidButton type="submit" variant="gold" size="lg" className="w-full">
+                {error && (
+                  <p className="rounded-xl border border-[#F3A8A8]/40 bg-[#F3A8A8]/10 px-4 py-2.5 text-xs text-[#F3A8A8]">
+                    {error}
+                  </p>
+                )}
+
+                <LiquidButton
+                  type="submit"
+                  variant="gold"
+                  size="lg"
+                  disabled={submitting}
+                  className={`w-full ${submitting ? "opacity-70" : ""}`}
+                >
                   <Sparkles className="h-4 w-4" />
-                  <span>Preview &amp; Order ${effectiveAmount} Voucher</span>
+                  <span>
+                    {submitting
+                      ? "Creating Voucher..."
+                      : `Preview & Order $${effectiveAmount} Voucher`}
+                  </span>
                 </LiquidButton>
               </form>
             )}

@@ -125,7 +125,7 @@ export default function AboutPage() {
           <SectionHeader
             eyebrow="Visit & Connect"
             title="Flagship Sanctuary Details"
-            description="Update address, phone, WhatsApp, and map embed link in src/data/site.ts anytime."
+            description="Find our flagship sanctuary address, concierge hours, and private valet details below."
           />
         </RevealOnScroll>
 
